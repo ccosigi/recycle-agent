@@ -4,7 +4,22 @@
 
 Microsoft AI School 수업에서 RAG를 배운 뒤 주제를 혼자 정해 만든 챗봇(Azure)을, Google ADK 에이전트로 다시 만들고 테스트하며 고쳐 나간 기록입니다.
 
-![아키텍처](docs/architecture.png)
+## 구조 비교: 처음 챗봇 → 바꾼 에이전트
+
+![처음 챗봇 구조](docs/arch_1_before.png)
+
+![바꾼 에이전트 구조](docs/arch_2_after.png)
+
+| 구분 | ① 처음 챗봇 (2026.11) | ② 바꾼 에이전트 (2026.12) |
+|---|---|---|
+| 순서를 정하는 쪽 | 코드 (1→5 고정) | Gemini (도구를 골라 부름, 함수 호출) |
+| 두뇌 | Azure AI Foundry gpt-4o-mini | Google Gemini 3.5 Flash-Lite (ADK) |
+| 문서 검색 | Azure AI Search 지식 기반 (검색 + 답변) | 같은 Azure AI Search를 검색만 하고, 답변은 Gemini |
+| "넣어도 되나" 판단 | 4단계 (순서상 건너뛸 수 없음) | 수거함 도구 실행 직전 코드 안전장치 |
+| 수거함 찾기 | 코드 안 `bins.py`, 동작구 416곳 | 코드 밖 MCP 서버, 동작구 + 관악구 |
+| 지역 늘리기 | 코드 수정 | MCP 서버에 데이터만 추가 |
+
+그대로 둔 것: 4가지를 비교해 고른 검색 방식과 문서 163조각, 카카오 좌표 + Python 거리 계산, yes / no / unclear 판정 방식.
 
 ## 만든 순서와 이유
 
@@ -85,7 +100,7 @@ recycle-agent/
 ├─ bins_mcp/
 │  ├─ server.py            수거함 찾기 MCP 서버
 │  └─ data/                구별 의류수거함 CSV
-└─ docs/architecture.png
+└─ docs/                   구조 그림 (처음 챗봇, 바꾼 에이전트)
 ```
 
 ## 실행 방법
