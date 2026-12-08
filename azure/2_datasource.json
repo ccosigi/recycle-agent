@@ -1,0 +1,6 @@
+{
+  "name": "recycle-datasource",
+  "type": "azureblob",
+  "credentials": { "connectionString": "${STORAGE_CONNECTION_STRING}" },
+  "container": { "name": "${STORAGE_CONTAINER}", "query": "recycle" }
+}

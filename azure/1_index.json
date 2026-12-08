@@ -1,0 +1,45 @@
+{
+  "name": "recycle-index",
+  "fields": [
+    { "name": "id", "type": "Edm.String", "key": true, "searchable": false, "filterable": true, "retrievable": true },
+    { "name": "title", "type": "Edm.String", "searchable": true, "retrievable": true, "analyzer": "ko.microsoft" },
+    { "name": "category", "type": "Edm.String", "searchable": true, "filterable": true, "facetable": true, "retrievable": true, "analyzer": "ko.microsoft" },
+    { "name": "content", "type": "Edm.String", "searchable": true, "retrievable": true, "analyzer": "ko.microsoft" },
+    { "name": "region", "type": "Edm.String", "searchable": false, "filterable": true, "facetable": true, "retrievable": true },
+    { "name": "doc_type", "type": "Edm.String", "searchable": false, "filterable": true, "facetable": true, "retrievable": true },
+    { "name": "source", "type": "Edm.String", "searchable": false, "retrievable": true },
+    { "name": "url", "type": "Edm.String", "searchable": false, "retrievable": true },
+    { "name": "page", "type": "Edm.Int32", "filterable": true, "retrievable": true },
+    { "name": "effective_date", "type": "Edm.String", "searchable": false, "retrievable": true },
+    { "name": "updated_date", "type": "Edm.String", "searchable": false, "retrievable": true },
+    { "name": "content_vector", "type": "Collection(Edm.Single)", "searchable": true, "retrievable": false, "dimensions": 1536, "vectorSearchProfile": "recycle-vector-profile" }
+  ],
+  "vectorSearch": {
+    "algorithms": [ { "name": "recycle-hnsw", "kind": "hnsw", "hnswParameters": { "metric": "cosine" } } ],
+    "vectorizers": [
+      {
+        "name": "recycle-vectorizer",
+        "kind": "azureOpenAI",
+        "azureOpenAIParameters": {
+          "resourceUri": "${FOUNDRY_ENDPOINT}",
+          "apiKey": "${FOUNDRY_KEY}",
+          "deploymentId": "${EMBEDDING_DEPLOYMENT}",
+          "modelName": "text-embedding-3-small"
+        }
+      }
+    ],
+    "profiles": [ { "name": "recycle-vector-profile", "algorithm": "recycle-hnsw", "vectorizer": "recycle-vectorizer" } ]
+  },
+  "semantic": {
+    "configurations": [
+      {
+        "name": "recycle-semantic",
+        "prioritizedFields": {
+          "titleField": { "fieldName": "title" },
+          "prioritizedContentFields": [ { "fieldName": "content" } ],
+          "prioritizedKeywordsFields": [ { "fieldName": "category" } ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "recycle-indexer",
+  "dataSourceName": "recycle-datasource",
+  "skillsetName": "recycle-skillset",
+  "targetIndexName": "recycle-index",
+  "parameters": { "configuration": { "parsingMode": "jsonArray" } },
+  "fieldMappings": [ { "sourceFieldName": "id", "targetFieldName": "id" } ],
+  "outputFieldMappings": [ { "sourceFieldName": "/document/content_vector", "targetFieldName": "content_vector" } ]
+}

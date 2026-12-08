@@ -1,0 +1,14 @@
+{
+  "name": "recycle-ks",
+  "kind": "searchIndex",
+  "description": "품목별 분리배출 방법(전국 기준), 동작구 배출 안내, 동작구 대형폐기물 수수료. 무엇을 어떻게 버리는지, 얼마인지 묻는 질문에 사용.",
+  "searchIndexParameters": {
+    "searchIndexName": "recycle-index",
+    "semanticConfigurationName": "recycle-semantic",
+    "sourceDataFields": [
+      { "name": "id" }, { "name": "title" }, { "name": "content" }, { "name": "region" },
+      { "name": "source" }, { "name": "url" }, { "name": "page" },
+      { "name": "effective_date" }, { "name": "updated_date" }
+    ]
+  }
+}
