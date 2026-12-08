@@ -1,0 +1,8 @@
+# 1) Azure RAG 챗봇 (rag_chatbot.py, evaluate.py 등)
+requests
+gradio
+
+# 2) Google ADK 에이전트 + MCP 서버 (adk_agent/, bins_mcp/)
+google-adk
+mcp
+python-dotenv
