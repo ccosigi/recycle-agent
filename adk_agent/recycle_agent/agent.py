@@ -61,14 +61,39 @@ bins_mcp = McpToolset(
     tool_filter=["find_nearest_clothing_bins"],
 )
 
-# 사진 판별도 별도 MCP 서버(vision_mcp/server.py, Azure gpt-4o-mini)로 연결
-vision_mcp = McpToolset(
+# 사진 판별은 선택 기능: 별도 MCP 서버(vision_mcp/server.py, Azure gpt-4o-mini)를 꽂았다 뺐다 함
+# .env의 PHOTO_FEATURE=off 이면 서버를 연결하지 않고, 글로 묻는 기능만 동작
+PHOTO_FEATURE = os.getenv("PHOTO_FEATURE", "on").strip().lower() not in ("off", "0", "false", "no")
+VISION_READY = {"ok": None}                              # None: 아직 모름, True/False: 서버 연결 결과
+
+
+class OptionalMcpToolset(McpToolset):
+    """서버가 켜지지 않아도 에이전트 전체가 멈추지 않게, 실패하면 도구 없이 계속 감"""
+
+    async def get_tools(self, readonly_context=None):
+        if VISION_READY["ok"] is False:                   # 한 번 실패하면 이 실행 동안은 다시 시도하지 않음
+            return []
+        try:
+            tools = await super().get_tools(readonly_context)
+            VISION_READY["ok"] = True
+            return tools
+        except Exception as e:                            # 서버 시작 실패, 연결 끊김 등
+            if VISION_READY["ok"] is not False:
+                print(f"[사진 기능] 판별 서버에 연결하지 못해 사진 없이 진행합니다: {e}", file=sys.stderr)
+            VISION_READY["ok"] = False
+            return []
+
+
+vision_mcp = OptionalMcpToolset(
     connection_params=StdioConnectionParams(
         server_params=StdioServerParameters(
-            command=sys.executable, args=[str(PROJECT / "vision_mcp" / "server.py")]),
+            command=sys.executable,
+            args=[os.getenv("VISION_SERVER", str(PROJECT / "vision_mcp" / "server.py"))]),
         timeout=60),
     tool_filter=["identify_item"],
 )
+if not PHOTO_FEATURE:
+    VISION_READY["ok"] = False
 
 
 # ---------- 사진 받기: 사용자가 올린 사진을 임시 폴더에 저장하고 사진 ID만 기록 ----------
@@ -83,6 +108,10 @@ def save_photo(callback_context):
     parts = (content.parts or []) if content else []
     photos = [p for p in parts if getattr(p, "inline_data", None) and p.inline_data.mime_type in EXT]
     state = callback_context.state
+    state["photo_unavailable"] = ""                      # 이번 메시지 사진을 못 쓰는 이유 (off / error)
+    if photos and not PHOTO_FEATURE:
+        state["photo_unavailable"] = "off"                # 기능이 꺼져 있으면 사진을 저장하지 않음
+        return None
     if photos:
         blob = photos[0].inline_data
         IMAGE_DIR.mkdir(exist_ok=True)
@@ -113,8 +142,15 @@ def strip_photo(callback_context, llm_request):
             else:
                 kept.append(p)
         content.parts = kept
+    st = callback_context.state
     if removed:
-        callback_context.state["photo_parts_stripped"] = callback_context.state.get("photo_parts_stripped", 0) + removed
+        st["photo_parts_stripped"] = st.get("photo_parts_stripped", 0) + removed
+    # 기능은 켜져 있는데 판별 서버가 안 켜진 경우: 사진을 지우고 '사진 없이' 진행
+    if st.get("photo_id") and not st.get("photo_checked") and VISION_READY["ok"] is False:
+        (IMAGE_DIR / st["photo_id"]).unlink(missing_ok=True)
+        st["photo_id"] = ""
+        st["photo_unavailable"] = "error"
+        llm_request.append_instructions([UNAVAILABLE["error"]])
     return None
 
 
@@ -272,11 +308,21 @@ INSTRUCTION = """당신은 동작구 분리배출 안내원입니다. 한국어�
 7. 설명은 3~5문장으로 하고, 마지막에 근거로 쓴 문서의 출처(source, 쪽, url)를 번호를 붙여 적으세요.
 """
 
+UNAVAILABLE = {
+    "off": "사용자가 사진을 보냈지만 사진 기능이 꺼져 있습니다. 사진은 볼 수 없다고 짧게 말하고, "
+           "버리려는 물건 이름(과 옷·신발이면 상태)을 글로 알려 달라고 하세요. 도구는 부르지 마세요.",
+    "error": "사용자가 사진을 보냈지만 지금 사진 판별 서버를 쓸 수 없습니다. 사진을 확인하지 못했다고 짧게 말하고, "
+             "버리려는 물건 이름(과 옷·신발이면 상태)을 글로 알려 달라고 하세요. 도구는 부르지 마세요.",
+}
+
+
 def instruction(ctx):
     """지시문 + 지금 대화의 사진 상태 (Gemini가 사진 ID를 알 수 있게)"""
     st = ctx.state
     photo = st.get("photo_id") or ""
-    if photo and not st.get("photo_checked"):
+    if st.get("photo_unavailable") in UNAVAILABLE:
+        status = UNAVAILABLE[st["photo_unavailable"]]
+    elif photo and not st.get("photo_checked"):
         status = f"현재 사진 ID: {photo} (아직 판별 전, 먼저 identify_item을 부르세요)"
     elif photo and not st.get("photo_confirmed"):
         status = f"사진 확인 질문을 했고 사용자 답을 기다리는 중: {st.get('photo_question', '')}"
@@ -292,7 +338,7 @@ root_agent = Agent(
     model=MODEL,
     description="동작구 분리배출 방법을 문서 근거로 안내하고, 의류수거함에 넣을 수 있으면 가까운 수거함을 찾아 준다. 사진도 받는다.",
     instruction=instruction,
-    tools=[search_recycling_docs, bins_mcp, vision_mcp],
+    tools=[search_recycling_docs, bins_mcp] + ([vision_mcp] if PHOTO_FEATURE else []),
     before_agent_callback=save_photo,
     before_model_callback=strip_photo,
     before_tool_callback=guard_bin_tool,
