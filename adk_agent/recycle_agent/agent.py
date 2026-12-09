@@ -116,6 +116,8 @@ def save_photo(callback_context):
         state["photo_unavailable"] = "off"                # 기능이 꺼져 있으면 사진을 저장하지 않음
         return None
     if photos:
+        if state.get("photo_id"):                         # 판별되지 못하고 남은 이전 사진이 있으면 지움
+            (IMAGE_DIR / state["photo_id"]).unlink(missing_ok=True)
         blob = photos[0].inline_data
         IMAGE_DIR.mkdir(exist_ok=True)
         image_id = uuid.uuid4().hex + EXT[blob.mime_type]
@@ -249,9 +251,15 @@ def judge_bin(item: str, docs: list) -> str:
 
 def guard_bin_tool(tool, args, tool_context):
     """None을 돌려주면 도구 실행, dict를 돌려주면 실행하지 않고 그 dict를 결과로 씀"""
+    st = tool_context.state
+    if tool.name == VISION_TOOL:
+        # 사진 ID는 Gemini가 베껴 쓰지 않고 코드가 넣음
+        # (대화가 길어지면 Gemini가 32자리 ID를 잘못 옮겨 없는 사진을 찾던 문제: 같은 사진 6번 중 5·6번째)
+        if st.get("photo_id"):
+            args["image_id"] = st["photo_id"]
+        return None
     if tool.name != BIN_TOOL:
         return None
-    st = tool_context.state
     if st.get("photo_id") and not st.get("photo_checked"):
         return {"result": "사진이 있으니 먼저 identify_item으로 사진 속 물건을 알아보세요."}
     if st.get("photo_id") and not st.get("photo_confirmed"):
