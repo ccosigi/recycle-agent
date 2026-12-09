@@ -38,6 +38,8 @@ def call_line(name, args):
         return "📷 **사진 판별** 요청 (MCP 서버 → Azure gpt-4o-mini)"
     if name == "search_recycling_docs":
         return f"🔎 **문서 검색** (Azure AI Search): \"{args.get('query', '')}\""
+    if name == "search_many_items":
+        return f"🔎 **여러 물건 문서 검색** (Azure AI Search, 물건마다): {', '.join(args.get('items', []))}"
     if name == BIN_TOOL:
         item = args.get("item") or "물건 없음, 위치만"
         return f"📍 **수거함 찾기** 요청 (MCP 서버): 장소 \"{args.get('place', '')}\", 물건 \"{item}\""
@@ -59,11 +61,15 @@ def mcp_text(resp):
 def response_line(name, resp):
     text = mcp_text(resp)
     if name == VISION_TOOL:
-        r = _tool_dict(resp) if not isinstance(resp, dict) or "item" not in resp else resp
+        r = resp if isinstance(resp, dict) and ("items" in resp or "error" in resp) else _tool_dict(resp)
         if r.get("error"):
             return f"　↳ 판별 실패 ({r['error']})"
-        line = (f"　↳ {r.get('item', '?')} / 재질 {r.get('material', '?')} / 확신 {r.get('confidence', '?')}"
-                f" / 상태 {r.get('condition', '?')}")
+        items = r.get("items", [])
+        line = f"　↳ 물건 {len(items)}종류 찾음" + (" (가려진 물건이 더 있을 수 있음)" if r.get("more_items_hidden") else "")
+        for it in items:
+            cnt = f" ×{it['count']}" if (it.get("count") or 1) > 1 else ""
+            line += (f"\n　　· {it.get('item', '?')}{cnt} / {it.get('material', '?')}"
+                     f" / 상태 {it.get('condition', '?')} / 확신 {it.get('confidence', '?')}")
         if r.get("ask_user"):
             line += "\n　↳ 🙋 **코드가 확인 질문을 만듦** → 사용자 답을 기다림"
         line += "\n　↳ 🗑️ 사진 파일 삭제"
@@ -72,6 +78,9 @@ def response_line(name, resp):
         docs = (resp or {}).get("documents", []) if isinstance(resp, dict) else []
         titles = ", ".join(f"[{d.get('region')}] {d.get('title')}" for d in docs[:2])
         return f"　↳ 문서 {len(docs)}개 찾음: {titles} …"
+    if name == "search_many_items":
+        res = (resp or {}).get("results", []) if isinstance(resp, dict) else []
+        return "\n".join(f"　↳ {r.get('item')}: {(r.get('documents') or [{}])[0].get('title', '문서 없음')}" for r in res) or "　↳ 결과 없음"
     if name == BIN_TOOL:
         if "[안전장치]" in text:
             return "　↳ 🛡️ **안전장치가 막음**: 문서상 의류수거함에 넣어도 된다고 확인되지 않음"

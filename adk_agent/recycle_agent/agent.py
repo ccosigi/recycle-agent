@@ -8,6 +8,7 @@
 import json
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -26,19 +27,12 @@ env = load_env()                                         # Azure 주소와 키 (
 MODEL = os.getenv("ADK_MODEL", "gemini-3.5-flash-lite")
 
 
-def search_recycling_docs(query: str, tool_context: ToolContext) -> dict:
-    """동작구·전국 분리배출 문서에서 물건을 버리는 방법, 수수료, 배출 요일을 찾는다.
-
-    Args:
-        query: 찾을 내용. 물건 이름과 공식 용어를 함께 쓰면 잘 찾는다. 예) "솜이불(침구류) 버리는 방법"
-
-    Returns:
-        documents: 관련 문서 최대 5개 (번호, 제목, 지역, 내용, 출처, 쪽, 링크)
-    """
+def _search(query, top, tool_context):
+    """Azure AI Search 하이브리드+의미 검색 → 문서 목록 (안전장치용으로 찾은 문서도 쌓아 둠)"""
     body = {
         "search": query,
         "select": "id, title, region, content, source, page, url",
-        "top": 5,
+        "top": top,
         "vectorQueries": [{"kind": "text", "text": query, "fields": "content_vector", "k": 50}],
         "queryType": "semantic",                          # 비교에서 가장 좋았던 하이브리드+의미
         "semanticConfiguration": "recycle-semantic",
@@ -52,7 +46,38 @@ def search_recycling_docs(query: str, tool_context: ToolContext) -> dict:
     # 안전장치가 쓸 수 있게, 이 대화에서 찾은 문서를 쌓아 둠
     seen = tool_context.state.get("searched_docs", [])
     tool_context.state["searched_docs"] = seen + [f"[{d['region']}] {d['title']}\n{d['content']}" for d in docs]
-    return {"documents": docs}
+    return docs
+
+
+def search_recycling_docs(query: str, tool_context: ToolContext) -> dict:
+    """동작구·전국 분리배출 문서에서 물건을 버리는 방법, 수수료, 배출 요일을 찾는다.
+
+    Args:
+        query: 찾을 내용. 물건 이름과 공식 용어를 함께 쓰면 잘 찾는다. 예) "솜이불(침구류) 버리는 방법"
+
+    Returns:
+        documents: 관련 문서 최대 5개 (번호, 제목, 지역, 내용, 출처, 쪽, 링크)
+    """
+    return {"documents": _search(query, 5, tool_context)}
+
+
+MAX_SEARCH_ITEMS = 12
+
+
+def search_many_items(items: list[str], tool_context: ToolContext) -> dict:
+    """물건 여러 개의 버리는 방법을 한 번에 찾는다. 사진 속 물건 목록처럼 물건이 2개 이상일 때 쓴다.
+
+    Args:
+        items: 물건 이름 목록. 재질과 공식 용어를 함께 쓰면 잘 찾는다. 예) ["가죽 구두", "셔츠(의류)", "종이상자"]
+
+    Returns:
+        results: 물건마다 관련 문서 최대 3개 ({item, documents})
+    """
+    # Gemini 호출을 아끼려고 검색은 코드가 물건마다 돌림 (도구 한 번 = Gemini 왕복 한 번)
+    results = []
+    for item in [i for i in items if i and i.strip()][:MAX_SEARCH_ITEMS]:
+        results.append({"item": item, "documents": _search(f"{item} 버리는 방법", 3, tool_context)})
+    return {"results": results}
 
 
 # 수거함 찾기는 에이전트 코드 안에 두지 않고, 별도 MCP 서버(bins_mcp/server.py)를 띄워 MCP로 연결
@@ -103,6 +128,7 @@ if not PHOTO_FEATURE:
 IMAGE_DIR = PROJECT / ".image_tmp"                       # vision_mcp 서버가 읽는 폴더와 같음
 EXT = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 VISION_TOOL = "identify_item"
+PHOTO_TTL = 600                                         # 임시 사진을 남겨 둘 수 있는 최대 시간(초)
 
 
 def save_photo(callback_context):
@@ -118,8 +144,11 @@ def save_photo(callback_context):
     if photos:
         if state.get("photo_id"):                         # 판별되지 못하고 남은 이전 사진이 있으면 지움
             (IMAGE_DIR / state["photo_id"]).unlink(missing_ok=True)
-        blob = photos[0].inline_data
         IMAGE_DIR.mkdir(exist_ok=True)
+        for old in IMAGE_DIR.iterdir():                   # 다른 대화에서 판별 전에 끝나 남은 사진도 10분 지나면 지움
+            if old.is_file() and time.time() - old.stat().st_mtime > PHOTO_TTL:
+                old.unlink(missing_ok=True)
+        blob = photos[0].inline_data
         image_id = uuid.uuid4().hex + EXT[blob.mime_type]
         (IMAGE_DIR / image_id).write_bytes(blob.data)
         state["photo_id"] = image_id
@@ -159,23 +188,40 @@ def strip_photo(callback_context, llm_request):
     return None
 
 
+def _item_label(it):
+    label = f"{it.get('item', '?')} ({it.get('material', '?')})"
+    if (it.get("count") or 1) > 1:
+        label += f" ×{it['count']}"
+    if it.get("confidence") == "low" or it.get("material") == "알 수 없음":
+        label += " - 확실하지 않음"
+    return label
+
+
 def photo_question(r):
-    """사진 판별 결과 → (확인 질문, 바로 진행해도 되는지). 질문 문장은 코드가 만듦"""
-    if not isinstance(r, dict) or r.get("error"):
+    """사진 판별 결과(물건 목록) → (확인 질문, 바로 진행해도 되는지). 질문 문장은 코드가 만듦"""
+    items = r.get("items") if isinstance(r, dict) else None
+    if not isinstance(r, dict) or r.get("error") or not items:
         return "사진으로 물건을 알아보지 못했어요. 어떤 물건을 버리시는지 알려 주세요.", False
-    item, material = r.get("item", ""), r.get("material", "")
-    cands = [c for c in r.get("candidates", []) if c and c != item][:2]
-    if not r.get("is_single_item", True):
-        return "사진에 물건이 여러 개 보여요. 어떤 물건을 버리시나요?", False
-    if r.get("confidence") == "low" or material == "알 수 없음":
-        options = ", ".join([item] + cands)
-        return f"사진만으로는 헷갈려요. {options} 중 어느 쪽인가요?", False
-    if material == "섬유":                                 # 옷·신발·이불은 상태를 항상 확인 (사진 판정은 틀릴 수 있음)
-        if r.get("condition") == "해짐·오염":
-            return (f"사진 속 물건은 {item}(으)로 보이는데, 얼룩이나 해진 부분처럼 보이는 곳이 있어요. "
-                    "다시 쓸 수 있는 상태인가요, 아니면 해지거나 오염됐나요?"), False
-        return f"사진 속 물건은 {item}(으)로 보여요. 맞나요? 그리고 다시 쓸 수 있는 깨끗한 상태인가요?", False
-    return "", True
+    if len(items) == 1 and not r.get("more_items_hidden"):
+        it = items[0]
+        name = it.get("item", "")
+        if it.get("confidence") == "low" or it.get("material") == "알 수 없음":
+            return f"사진만으로는 헷갈려요. {name}처럼 보이는데, 어떤 물건(재질)인지 알려 주세요.", False
+        if it.get("wearable"):                            # 옷·신발은 상태를 항상 확인 (사진 판정은 틀릴 수 있음)
+            if it.get("condition") == "해짐·오염":
+                return (f"사진 속 물건은 {name}(으)로 보이는데, 얼룩이나 해진 부분처럼 보이는 곳이 있어요. "
+                        "다시 쓸 수 있는 상태인가요, 아니면 해지거나 오염됐나요?"), False
+            return f"사진 속 물건은 {name}(으)로 보여요. 맞나요? 그리고 다시 쓸 수 있는 깨끗한 상태인가요?", False
+        return "", True
+    # 물건이 여러 개면 항상 목록을 보여 주고 확인받음 (놓친 물건, 버리지 않을 물건이 있을 수 있음)
+    lines = "\n".join(f"{n}. {_item_label(it)}" for n, it in enumerate(items, 1))
+    q = f"사진에서 이 물건들이 보여요.\n{lines}\n"
+    if r.get("more_items_hidden"):
+        q += "물건이 겹쳐 있어 다 찾지 못했을 수 있어요.\n"
+    q += "버리지 않을 물건이나 빠진 물건이 있으면 알려 주세요."
+    if any(it.get("wearable") for it in items):
+        q += " 옷·신발은 다시 쓸 수 있는 깨끗한 상태인지도 알려 주세요."
+    return q, False
 
 
 def _tool_dict(resp):
@@ -214,7 +260,7 @@ def after_vision(tool, args, tool_context, tool_response):
         out["ask_user"] = question
         out["next"] = "다른 도구를 부르지 말고 ask_user 질문만 그대로 사용자에게 하세요."
     else:
-        out["next"] = "item과 material로 search_recycling_docs를 불러 버리는 방법을 찾으세요."
+        out["next"] = "items의 물건 이름과 재질로 search_recycling_docs를 불러 버리는 방법을 찾으세요."
     return out
 
 
@@ -303,6 +349,15 @@ INSTRUCTION = """당신은 동작구 분리배출 안내원입니다. 한국어�
   find_nearest_clothing_bins의 item에는 상태를 함께 넣으세요. 예) "깨끗한 운동화", "구멍 난 양말"
 - ask_user가 없으면 item과 material(재질)로 바로 search_recycling_docs를 부르세요. 예) "유리병 버리는 방법"
 
+[여러 물건]
+- 버릴 물건이 2개 이상이면(사진 속 물건 목록을 사용자가 확인한 경우 포함) search_many_items를 한 번만 불러
+  버릴 물건 전체를 넘기세요. 사용자가 빼 달라고 한 물건은 넣지 말고, 더해 달라고 한 물건은 넣으세요.
+- 답은 버리는 방법별로 묶어 쓰세요. 예) "재활용품(집 앞 배출): 종이상자", "특수마대: 가죽 구두, 고무 슬리퍼",
+  "의류수거함: 셔츠, 바지". 방법마다 한두 문장으로 설명하고, 문서로 확인되지 않는 물건은 따로 "확인할 수 없음"으로 묶으세요.
+- 의류수거함에 넣어도 된다고 확인된 물건이 있고 사용자가 장소를 말했으면 find_nearest_clothing_bins를 한 번 부르고,
+  item에는 의류수거함에 넣을 물건만 상태와 함께 넣으세요. 예) "깨끗한 셔츠, 깨끗한 바지"
+- 여러 물건 답은 3~5문장 제한을 지키지 않아도 됩니다.
+
 [지역]
 - 분리배출 문서는 동작구 문서와 전국 기준 문서만 있습니다. 동작구가 아닌 곳(예: 관악구)의 물건 질문은
   전국 기준 문서로 판단하고, 답에 "동작구 외 지역이라 전국 기준으로 안내한다"고 밝히세요.
@@ -349,7 +404,7 @@ root_agent = Agent(
     model=MODEL,
     description="동작구 분리배출 방법을 문서 근거로 안내하고, 의류수거함에 넣을 수 있으면 가까운 수거함을 찾아 준다. 사진도 받는다.",
     instruction=instruction,
-    tools=[search_recycling_docs, bins_mcp] + ([vision_mcp] if PHOTO_FEATURE else []),
+    tools=[search_recycling_docs, search_many_items, bins_mcp] + ([vision_mcp] if PHOTO_FEATURE else []),
     before_agent_callback=save_photo,
     before_model_callback=strip_photo,
     before_tool_callback=guard_bin_tool,
