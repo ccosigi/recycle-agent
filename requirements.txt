@@ -7,3 +7,4 @@ azure-storage-blob   # setup_azure.py에서 문서 조각을 Blob에 올릴 때
 google-adk
 mcp
 python-dotenv
+pillow               # vision_mcp: 사진을 줄여서 보낼 때

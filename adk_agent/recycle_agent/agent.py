@@ -8,6 +8,7 @@
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]          # 의류수거함_실습 폴더
@@ -60,6 +61,121 @@ bins_mcp = McpToolset(
     tool_filter=["find_nearest_clothing_bins"],
 )
 
+# 사진 판별도 별도 MCP 서버(vision_mcp/server.py, Azure gpt-4o-mini)로 연결
+vision_mcp = McpToolset(
+    connection_params=StdioConnectionParams(
+        server_params=StdioServerParameters(
+            command=sys.executable, args=[str(PROJECT / "vision_mcp" / "server.py")]),
+        timeout=60),
+    tool_filter=["identify_item"],
+)
+
+
+# ---------- 사진 받기: 사용자가 올린 사진을 임시 폴더에 저장하고 사진 ID만 기록 ----------
+IMAGE_DIR = PROJECT / ".image_tmp"                       # vision_mcp 서버가 읽는 폴더와 같음
+EXT = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+VISION_TOOL = "identify_item"
+
+
+def save_photo(callback_context):
+    """새 메시지에 사진이 있으면 저장하고, 사진 확인 상태를 처음부터 다시 시작"""
+    content = callback_context.user_content
+    parts = (content.parts or []) if content else []
+    photos = [p for p in parts if getattr(p, "inline_data", None) and p.inline_data.mime_type in EXT]
+    state = callback_context.state
+    if photos:
+        blob = photos[0].inline_data
+        IMAGE_DIR.mkdir(exist_ok=True)
+        image_id = uuid.uuid4().hex + EXT[blob.mime_type]
+        (IMAGE_DIR / image_id).write_bytes(blob.data)
+        state["photo_id"] = image_id
+        state["photo_checked"] = False                    # 사진 판별 도구를 아직 안 부름
+        state["photo_confirmed"] = False                  # 사용자 확인 전
+        state["photo_question"] = ""
+    elif state.get("photo_question") and not state.get("photo_confirmed"):
+        # 확인 질문 다음에 온 사용자 답 = 확인
+        state["photo_confirmed"] = True
+    return None
+
+
+def strip_photo(callback_context, llm_request):
+    """Gemini에게 보내는 메시지에서 사진을 빼고 표시만 남김.
+    사진은 판별 서버(Azure)에만 보내고, Gemini는 판별 결과(글)만 보게 해서 사진이 나가는 곳을 하나로 줄임"""
+    from google.genai import types
+    removed = 0
+    for content in llm_request.contents or []:
+        parts = content.parts or []
+        kept = []
+        for p in parts:
+            if getattr(p, "inline_data", None) and (p.inline_data.mime_type or "").startswith("image/"):
+                removed += 1
+                kept.append(types.Part(text="[사용자가 사진을 첨부함. 사진 내용은 identify_item 결과로만 판단]"))
+            else:
+                kept.append(p)
+        content.parts = kept
+    if removed:
+        callback_context.state["photo_parts_stripped"] = callback_context.state.get("photo_parts_stripped", 0) + removed
+    return None
+
+
+def photo_question(r):
+    """사진 판별 결과 → (확인 질문, 바로 진행해도 되는지). 질문 문장은 코드가 만듦"""
+    if not isinstance(r, dict) or r.get("error"):
+        return "사진으로 물건을 알아보지 못했어요. 어떤 물건을 버리시는지 알려 주세요.", False
+    item, material = r.get("item", ""), r.get("material", "")
+    cands = [c for c in r.get("candidates", []) if c and c != item][:2]
+    if not r.get("is_single_item", True):
+        return "사진에 물건이 여러 개 보여요. 어떤 물건을 버리시나요?", False
+    if r.get("confidence") == "low" or material == "알 수 없음":
+        options = ", ".join([item] + cands)
+        return f"사진만으로는 헷갈려요. {options} 중 어느 쪽인가요?", False
+    if material == "섬유":                                 # 옷·신발·이불은 상태를 항상 확인 (사진 판정은 틀릴 수 있음)
+        if r.get("condition") == "해짐·오염":
+            return (f"사진 속 물건은 {item}(으)로 보이는데, 얼룩이나 해진 부분처럼 보이는 곳이 있어요. "
+                    "다시 쓸 수 있는 상태인가요, 아니면 해지거나 오염됐나요?"), False
+        return f"사진 속 물건은 {item}(으)로 보여요. 맞나요? 그리고 다시 쓸 수 있는 깨끗한 상태인가요?", False
+    return "", True
+
+
+def _tool_dict(resp):
+    """MCP 도구 응답에서 결과 dict를 꺼냄"""
+    if isinstance(resp, dict):
+        if isinstance(resp.get("structuredContent"), dict):
+            sc = resp["structuredContent"]
+            return sc.get("result", sc) if isinstance(sc.get("result"), dict) else sc
+        for c in resp.get("content") or []:
+            text = c.get("text") if isinstance(c, dict) else getattr(c, "text", None)
+            if text:
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    pass
+        return resp
+    return {}
+
+
+def after_vision(tool, args, tool_context, tool_response):
+    """사진 판별 직후: 사진 파일 삭제, 확인 질문이 필요한지 코드로 정해 결과에 붙임"""
+    if tool.name != VISION_TOOL:
+        return None
+    image_id = args.get("image_id", "")
+    if image_id and "/" not in image_id and "\\" not in image_id:
+        (IMAGE_DIR / image_id).unlink(missing_ok=True)   # 판단이 끝나면 사진은 바로 지움
+    r = _tool_dict(tool_response)
+    question, ok = photo_question(r)
+    st = tool_context.state
+    st["photo_checked"] = True
+    st["photo_result"] = r
+    st["photo_question"] = question
+    st["photo_confirmed"] = ok
+    out = dict(r) if isinstance(r, dict) else {}
+    if question:
+        out["ask_user"] = question
+        out["next"] = "다른 도구를 부르지 말고 ask_user 질문만 그대로 사용자에게 하세요."
+    else:
+        out["next"] = "item과 material로 search_recycling_docs를 불러 버리는 방법을 찾으세요."
+    return out
+
 
 # ---------- 코드 안전장치: 수거함 도구가 실행되기 직전에 검사 ----------
 BIN_TOOL = "find_nearest_clothing_bins"
@@ -96,6 +212,12 @@ def guard_bin_tool(tool, args, tool_context):
     """None을 돌려주면 도구 실행, dict를 돌려주면 실행하지 않고 그 dict를 결과로 씀"""
     if tool.name != BIN_TOOL:
         return None
+    st = tool_context.state
+    if st.get("photo_id") and not st.get("photo_checked"):
+        return {"result": "사진이 있으니 먼저 identify_item으로 사진 속 물건을 알아보세요."}
+    if st.get("photo_id") and not st.get("photo_confirmed"):
+        return {"result": "[사진 확인 전] 사용자가 물건과 상태를 확인하기 전에는 위치를 찾지 않습니다. "
+                          f"먼저 이 질문을 하세요: {st.get('photo_question', '')}"}
     item = (args.get("item") or "").strip()
     docs = tool_context.state.get("searched_docs", [])
     if not item:
@@ -126,6 +248,14 @@ INSTRUCTION = """당신은 동작구 분리배출 안내원입니다. 한국어�
 - 위치나 거리는 절대 추측하지 말고 find_nearest_clothing_bins 결과만 쓰세요. 결과 목록과 기준일은 빠짐없이 그대로 보여 주세요.
 - find_nearest_clothing_bins를 부를 때 item에는 사용자가 버리려는 물건 이름을 넣고, 위치만 물었으면 ""를 넣으세요.
 
+[사진]
+- 사용자가 사진을 올리면(현재 사진 ID가 있고 아직 판별 전이면) 가장 먼저 identify_item(image_id=현재 사진 ID)를 부르세요.
+  당신에게는 사진 대신 "[사용자가 사진을 첨부함]" 표시만 전달되므로, 물건은 identify_item 결과로만 판단하세요.
+- identify_item 결과에 ask_user가 있으면 다른 도구를 부르지 말고 그 질문만 그대로 하고 답을 기다리세요.
+- 사용자가 답하면, 사용자가 확인한 물건 이름과 상태를 기준으로 search_recycling_docs → (넣어도 되면) find_nearest_clothing_bins 순서로 진행하세요.
+  find_nearest_clothing_bins의 item에는 상태를 함께 넣으세요. 예) "깨끗한 운동화", "구멍 난 양말"
+- ask_user가 없으면 item과 material(재질)로 바로 search_recycling_docs를 부르세요. 예) "유리병 버리는 방법"
+
 [지역]
 - 분리배출 문서는 동작구 문서와 전국 기준 문서만 있습니다. 동작구가 아닌 곳(예: 관악구)의 물건 질문은
   전국 기준 문서로 판단하고, 답에 "동작구 외 지역이라 전국 기준으로 안내한다"고 밝히세요.
@@ -142,11 +272,29 @@ INSTRUCTION = """당신은 동작구 분리배출 안내원입니다. 한국어�
 7. 설명은 3~5문장으로 하고, 마지막에 근거로 쓴 문서의 출처(source, 쪽, url)를 번호를 붙여 적으세요.
 """
 
+def instruction(ctx):
+    """지시문 + 지금 대화의 사진 상태 (Gemini가 사진 ID를 알 수 있게)"""
+    st = ctx.state
+    photo = st.get("photo_id") or ""
+    if photo and not st.get("photo_checked"):
+        status = f"현재 사진 ID: {photo} (아직 판별 전, 먼저 identify_item을 부르세요)"
+    elif photo and not st.get("photo_confirmed"):
+        status = f"사진 확인 질문을 했고 사용자 답을 기다리는 중: {st.get('photo_question', '')}"
+    elif photo:
+        status = f"사진 판별 결과(사용자 확인 끝): {json.dumps(st.get('photo_result', {}), ensure_ascii=False)}"
+    else:
+        status = "현재 사진 없음"
+    return INSTRUCTION + "\n[현재 사진 상태]\n" + status
+
+
 root_agent = Agent(
     name="dongjak_recycle_agent",
     model=MODEL,
-    description="동작구 분리배출 방법을 문서 근거로 안내하고, 의류수거함에 넣을 수 있으면 가까운 수거함을 찾아 준다.",
-    instruction=INSTRUCTION,
-    tools=[search_recycling_docs, bins_mcp],
+    description="동작구 분리배출 방법을 문서 근거로 안내하고, 의류수거함에 넣을 수 있으면 가까운 수거함을 찾아 준다. 사진도 받는다.",
+    instruction=instruction,
+    tools=[search_recycling_docs, bins_mcp, vision_mcp],
+    before_agent_callback=save_photo,
+    before_model_callback=strip_photo,
     before_tool_callback=guard_bin_tool,
+    after_tool_callback=after_vision,
 )
