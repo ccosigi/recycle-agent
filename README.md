@@ -139,6 +139,7 @@ recycle-agent/
 ├─ azure/                  Azure AI Search 설정 JSON
 ├─ adk_agent/
 │  ├─ recycle_agent/agent.py   ADK 에이전트, 도구, 코드 안전장치
+│  ├─ app.py                   Gradio 화면 (채팅 + 에이전트가 한 일)
 │  ├─ test_guard.py            안전장치만 따로 시험
 │  ├─ run_eval.py              질문 30개 + 안전 질문 시험
 │  ├─ run_safety.py            안전 질문 시험 (--region: 지역 질문 포함)
@@ -172,6 +173,7 @@ recycle-agent/
    .venv\Scripts\adk web
    ```
    브라우저에서 http://127.0.0.1:8000 을 열고 `recycle_agent`를 고릅니다. 수거함 MCP 서버는 에이전트가 알아서 같이 켭니다.
+   - 사용자용 화면(Gradio)으로 보려면 `.venv\Scripts\python app.py` (http://127.0.0.1:7860). 왼쪽은 채팅(글 + 사진), 오른쪽 **"에이전트가 한 일"** 칸에 이번 답에서 Gemini가 부른 도구와 안전장치 판정이 순서대로 나옵니다. 에이전트 코드는 그대로 두고 화면만 붙인 것입니다.
 4. 안전장치만 시험
    ```
    .venv\Scripts\python test_guard.py 솜이불 운동화

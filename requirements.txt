@@ -1,6 +1,6 @@
 # 1) Azure RAG 챗봇 (rag_chatbot.py, evaluate.py 등)
 requests
-gradio
+gradio               # rag_chatbot.py, adk_agent/app.py 화면
 azure-storage-blob   # setup_azure.py에서 문서 조각을 Blob에 올릴 때
 
 # 2) Google ADK 에이전트 + MCP 서버 (adk_agent/, bins_mcp/)
