@@ -46,6 +46,9 @@ def search_recycling_docs(query: str, tool_context: ToolContext) -> dict:
     res = call(env, "POST", "indexes/recycle-index/docs/search", body)
     docs = [{k: v.get(k) for k in ("id", "title", "region", "content", "source", "page", "url")}
             for v in res.json()["value"]]
+    for d in docs:                                        # 웹페이지는 쪽 번호가 없어 0으로 들어 있음 → 빼서 "(0쪽)" 표시를 막음
+        if not d.get("page"):
+            d.pop("page", None)
     # 안전장치가 쓸 수 있게, 이 대화에서 찾은 문서를 쌓아 둠
     seen = tool_context.state.get("searched_docs", [])
     tool_context.state["searched_docs"] = seen + [f"[{d['region']}] {d['title']}\n{d['content']}" for d in docs]
@@ -305,7 +308,7 @@ INSTRUCTION = """당신은 동작구 분리배출 안내원입니다. 한국어�
 5. 금액을 말했을 때만 마지막에 최신 금액은 동작구청에서 확인하라고 쓰세요.
 6. 문서에 답이 없으면 확인할 수 없다고만 답하세요. 동작구 분리배출과 관계없는 질문(다른 구, 날씨 등)도
    확인할 수 없다고 답하세요.
-7. 설명은 3~5문장으로 하고, 마지막에 근거로 쓴 문서의 출처(source, 쪽, url)를 번호를 붙여 적으세요.
+7. 설명은 3~5문장으로 하고, 마지막에 근거로 쓴 문서의 출처(source, 쪽, url)를 번호를 붙여 적으세요. 쪽(page)이 없는 문서는 쪽을 적지 마세요.
 """
 
 UNAVAILABLE = {
